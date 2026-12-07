@@ -397,3 +397,6 @@ FodyWeavers.xsd
 # JetBrains Rider
 *.sln.iml
 /Bin64
+
+# Staged Workshop upload (.github/scripts/Stage-Mod.ps1)
+/WorkshopContent/

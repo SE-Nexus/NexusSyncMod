@@ -1,0 +1,240 @@
+name: Workshop
+
+on:
+  push:
+    branches: [main]
+    paths: ['NexusSyncMod/**', '.github/**', 'NexusSyncModV3.sln']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish to the Steam Workshop (main only)
+        type: boolean
+        default: false
+      force:
+        description: Upload even if the mod files have not changed since the last upload
+        type: boolean
+        default: false
+      changenote:
+        description: Workshop change note (default - the commit list since the last upload)
+        type: string
+        default: ''
+
+# Never cancel a run part way: it could stop a Workshop upload half done.
+concurrency:
+  group: workshop-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Dedicated server installed by the NexusGlobal Build workflow on the same runner. Its DLLs are enough to compile the mod.
+  GAME_DIR: C:\ci\torch
+  STEAMCMD_DIR: C:\ci\steamcmd-workshop
+
+jobs:
+  # Compiles the mod scripts against the game DLLs (MDK2 analyzers flag scripts the game's whitelist would reject),
+  # then stages exactly the files that go to the Workshop.
+  check:
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: powershell
+
+    outputs:
+      workshop_id: ${{ steps.stage.outputs.workshop_id }}
+      mod_version: ${{ steps.stage.outputs.mod_version }}
+      size: ${{ steps.stage.outputs.size }}
+      files: ${{ steps.stage.outputs.files }}
+      game_build: ${{ steps.link.outputs.game_build }}
+
+    steps:
+      # The Bin64 junction from a previous run points into the game install; drop it before checkout cleans the workspace.
+      - name: Remove old game junction
+        run: |
+          $j = Join-Path $env:GITHUB_WORKSPACE 'Bin64'
+          if ((Test-Path $j) -and ((Get-Item $j -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { cmd /c rmdir "$j" }
+
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Link game binaries
+        id: link
+        run: |
+          $bin = Join-Path $env:GAME_DIR 'DedicatedServer64'
+          if (-not (Test-Path (Join-Path $bin 'Sandbox.Game.dll'))) {
+            throw "No dedicated server in $bin. Run the NexusGlobal Build workflow on this runner first, or change GAME_DIR."
+          }
+          cmd /c mklink /J Bin64 "$bin" | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'Could not create the Bin64 junction.' }
+          $manifest = Join-Path $env:GAME_DIR 'steamapps\appmanifest_298740.acf'
+          $build = if ((Test-Path $manifest) -and ((Get-Content $manifest -Raw) -match '"buildid"\s+"(\d+)"')) { $Matches[1] } else { '' }
+          "game_build=$build" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Bin64 -> $bin (SE DS build $build)"
+
+      - name: Locate MSBuild
+        id: msbuild
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -prerelease -requires Microsoft.Component.MSBuild -find 'MSBuild\**\Bin\MSBuild.exe' | Select-Object -First 1
+          if (-not $msbuild) { throw 'MSBuild not found. Install Visual Studio or Build Tools with the .NET desktop workload.' }
+          "path=$msbuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      # PostBuildEvent is cleared: build.bat would copy the mod into the runner account's AppData.
+      - name: Compile mod scripts
+        run: |
+          & '${{ steps.msbuild.outputs.path }}' NexusSyncModV3.sln `
+            -restore -p:RestorePackagesConfig=true `
+            -p:Configuration=Release "-p:Platform=Any CPU" -p:PostBuildEvent= `
+            -m -nologo -v:m
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage Workshop files
+        id: stage
+        run: '& .github\scripts\Stage-Mod.ps1 -OutDir "$env:RUNNER_TEMP\WorkshopContent"'
+
+      - name: Upload Workshop files
+        uses: actions/upload-artifact@v5
+        with:
+          name: workshop-content
+          path: ${{ steps.stage.outputs.content_dir }}
+          if-no-files-found: error
+
+      - name: Remove game junction
+        if: always()
+        run: |
+          $j = Join-Path $env:GITHUB_WORKSPACE 'Bin64'
+          if ((Test-Path $j) -and ((Get-Item $j -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { cmd /c rmdir "$j" }
+
+  # Only on a manual run of main with "publish" ticked. Steam secrets live in the "workshop" environment,
+  # so check runs never see them.
+  publish:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, windows]
+    environment: workshop
+    timeout-minutes: 30
+    permissions:
+      contents: write # push the workshop tag
+    defaults:
+      run:
+        shell: powershell
+
+    outputs:
+      status: ${{ steps.result.outputs.status }}
+      message: ${{ steps.upload.outputs.message }}
+      prev_tag: ${{ steps.changes.outputs.prev_tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # tags and history, for change detection and the change note
+
+      # Compares the mod folder with the commit of the last upload (tag workshop/*).
+      - name: Look for changes
+        id: changes
+        env:
+          FORCE: ${{ inputs.force }}
+          CHANGENOTE: ${{ inputs.changenote }}
+        run: |
+          $ErrorActionPreference = 'Continue' # git writes notices to stderr
+          $prev = git describe --tags --abbrev=0 --match 'workshop/*' HEAD 2>$null
+          "prev_tag=$prev" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $paths = 'NexusSyncMod/Data', 'NexusSyncMod/Models', 'NexusSyncMod/Textures', 'NexusSyncMod/Audio', 'NexusSyncMod/metadata.mod'
+          $changed = $true
+          if ($prev) {
+            git diff --quiet $prev HEAD -- @paths 2>$null
+            $changed = $LASTEXITCODE -ne 0
+          }
+          Write-Host "Last upload: $(if ($prev) { $prev } else { 'none' }). Mod files changed: $changed. Force: $env:FORCE"
+          "upload=$(if ($changed -or $env:FORCE -eq 'true') { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+          # Change note: the given text, or the commit subjects since the last upload.
+          $note = $env:CHANGENOTE
+          if (-not $note) {
+            $range = if ($prev) { "$prev..HEAD" } else { 'HEAD' }
+            $subjects = @(git log --no-merges --format=%s -n 20 $range -- @paths 2>$null)
+            $note = if ($subjects) { ($subjects | ForEach-Object { "- $_" }) -join "`n" } else { 'Maintenance update' }
+          }
+          [IO.File]::WriteAllText("$env:RUNNER_TEMP\changenote.txt", $note)
+
+      - name: Download Workshop files
+        if: steps.changes.outputs.upload == 'true'
+        uses: actions/download-artifact@v5
+        with:
+          name: workshop-content
+          path: ${{ runner.temp }}\WorkshopContent
+
+      - name: Upload to Steam Workshop
+        id: upload
+        if: steps.changes.outputs.upload == 'true'
+        env:
+          STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
+          STEAM_PASSWORD: ${{ secrets.STEAM_PASSWORD }}
+          STEAM_SHARED_SECRET: ${{ secrets.STEAM_SHARED_SECRET }}
+          WORKSHOP_ID: ${{ needs.check.outputs.workshop_id }}
+        run: |
+          & .github\scripts\Publish-Workshop.ps1 -ContentDir "$env:RUNNER_TEMP\WorkshopContent" -ItemId $env:WORKSHOP_ID `
+            -ChangeNote ([IO.File]::ReadAllText("$env:RUNNER_TEMP\changenote.txt")) -SteamCmdDir $env:STEAMCMD_DIR
+
+      - name: Result
+        id: result
+        if: always()
+        env:
+          UPLOAD: ${{ steps.changes.outputs.upload }}
+          OUTCOME: ${{ steps.upload.outcome }}
+        run: |
+          $status = if ($env:UPLOAD -eq 'false') { 'unchanged' } elseif ($env:OUTCOME -eq 'success') { 'uploaded' } else { 'failed' }
+          "status=$status" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Workshop: $status"
+
+      # Tags each upload as workshop/<date>-<run>. The next run compares against it and lists commits since it.
+      - name: Tag upload
+        if: steps.upload.outcome == 'success'
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tag = "workshop/$((Get-Date).ToUniversalTime().ToString('yyyy-MM-dd'))-$env:GITHUB_RUN_NUMBER"
+          git tag $tag $env:GITHUB_SHA
+          git push --quiet origin "refs/tags/$tag" 2>$null
+          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::Could not push tag $tag; the next run will upload again."; exit 0 }
+          Write-Host "Tagged $tag"
+
+  # Posts to Discord: uploads and failures always, passing checks when the NOTIFY_BUILDS variable is "true".
+  notify:
+    needs: [check, publish]
+    if: always()
+    runs-on: [self-hosted, windows]
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # look up which job and step failed
+    defaults:
+      run:
+        shell: powershell
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # commit history for the changelog
+          sparse-checkout: .github/scripts
+
+      - name: Post to Discord
+        continue-on-error: true
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          NOTIFY_BUILDS: ${{ vars.NOTIFY_BUILDS }}
+          DISCORD_USERNAME: ${{ vars.DISCORD_USERNAME }}
+          DISCORD_AVATAR_URL: ${{ vars.DISCORD_AVATAR_URL }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          PUBLISH_STATUS: ${{ needs.publish.outputs.status }}
+          PUBLISH_MESSAGE: ${{ needs.publish.outputs.message }}
+          PREV_TAG: ${{ needs.publish.outputs.prev_tag }}
+          WORKSHOP_ID: ${{ needs.check.outputs.workshop_id }}
+          MOD_VERSION: ${{ needs.check.outputs.mod_version }}
+          MOD_SIZE: ${{ needs.check.outputs.size }}
+          MOD_FILES: ${{ needs.check.outputs.files }}
+          GAME_BUILD: ${{ needs.check.outputs.game_build }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: '& .github\scripts\Send-DiscordNotification.ps1'
