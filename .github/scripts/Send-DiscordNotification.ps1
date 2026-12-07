@@ -33,6 +33,7 @@ $short = $sha.Substring(0, 7)
 $branch = $env:GITHUB_REF_NAME
 $workshopUrl = if ($env:WORKSHOP_ID) { "https://steamcommunity.com/sharedfiles/filedetails/?id=$($env:WORKSHOP_ID)" } else { $null }
 
+$ModName = if ($env:MOD_NAME) { $env:MOD_NAME } else { 'NexusSyncModV3' }
 $Green = 0x2ECC71; $Red = 0xE74C3C; $Blue = 0x3498DB; $Grey = 0x95A5A6
 
 # ---------------- Decide what to post ----------------
@@ -158,32 +159,32 @@ $workshopField = if ($workshopUrl) { @{ name = 'Workshop'; value = "[$($env:WORK
 
 switch ($kind) {
     'published' {
-        $title = 'Nexus Sync Mod updated on the Workshop'
+        $title = "$ModName updated on the Workshop"
         $color = $Green
         $header = if ($env:PREV_TAG) { "**Changes since ``$($env:PREV_TAG)``**" } else { '**Recent changes**' }
         $description = "$header`n$(Format-Commits $commits $total)"
         if ($workshopUrl) { $description += "`n`n[Workshop page]($workshopUrl) | [Change notes](https://steamcommunity.com/sharedfiles/filedetails/changelog/$($env:WORKSHOP_ID))" }
     }
     'unchanged' {
-        $title = 'Workshop publish ran, nothing changed'
+        $title = "$ModName publish ran, nothing changed"
         $color = $Grey
         $description = "The mod files are the same as the last upload (``$($env:PREV_TAG)``). Run with **force** ticked to upload anyway."
     }
     'publish-failed' {
-        $title = 'Workshop publish failed'
+        $title = "$ModName Workshop publish failed"
         $color = $Red
         if ($env:PUBLISH_MESSAGE) { $fields += @{ name = 'Error'; value = "``````$($env:PUBLISH_MESSAGE)``````"; inline = $false } }
         $description = "[Open the run log]($runUrl)"
     }
     'check-failed' {
-        $title = "Mod check failed on $branch"
+        $title = "$ModName check failed on $branch"
         $color = $Red
         $failedSteps = Get-FailedSteps
         if ($failedSteps) { $fields += @{ name = 'Failed'; value = $failedSteps; inline = $false } }
         $description = "$(Format-Commits $commits $total)`n`n[Open the run log]($runUrl)"
     }
     'check-passed' {
-        $title = "Mod check passed on $branch"
+        $title = "$ModName check passed on $branch"
         $color = $Blue
         $description = Format-Commits $commits $total
     }
