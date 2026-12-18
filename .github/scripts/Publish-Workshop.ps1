@@ -156,12 +156,12 @@ try {
     }
     if ($script:TimedOut) {
         $message = "SteamCMD did not finish within $TimeoutMinutes minutes (likely waiting for a Steam Guard code)."
-    } elseif ($out -match '(?m)^\s*Success\.?\s*$' -and $out -notmatch 'ERROR!') {
+    } elseif ($out -match 'Committing update[.\s]*Success' -and $out -cnotmatch 'ERROR!') {
         $status = 'uploaded'
     } else {
         foreach ($pattern in $hints.Keys) { if ($out -match $pattern) { $message = $hints[$pattern]; break } }
         if (-not $message) {
-            $err = ($out -split "`n" | Where-Object { $_ -match 'ERROR|FAILED' } | Select-Object -Last 1)
+            $err = ($out -split "`n" | Where-Object { $_ -cmatch 'ERROR|FAILED' -and $_ -notmatch '^\s*"?@' } | Select-Object -Last 1)
             $message = if ($err) { $err.Trim() } else { "SteamCMD finished without reporting success (exit $($script:SteamExit))." }
         }
     }
