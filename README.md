@@ -1,8 +1,12 @@
 # NexusSyncMod
- 
+
+[![Workshop](https://github.com/SE-Nexus/NexusSyncMod/actions/workflows/workshop.yml/badge.svg?branch=main)](https://github.com/SE-Nexus/NexusSyncMod/actions/workflows/workshop.yml)
+
 Steam mod for client side components of Nexus
 
 https://steamcommunity.com/sharedfiles/filedetails/?id=3322895374
+
+Workshop updates are built and published by [GitHub Actions](.github/workflows/workshop.yml). See [Publishing to the Steam Workshop](#publishing-to-the-steam-workshop).
 
 ## Publishing to the Steam Workshop
 
